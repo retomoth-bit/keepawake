@@ -2,22 +2,157 @@
 'use strict';
 
 /*
- * keepawake — 蓋を閉じてもMacを起こしたままにする小さなローカルアプリ
+ * keepawake — 蓋を閉じてもMac/Windowsを起こしたままにする小さなローカルアプリ
  *
- * 仕組み: macOS標準の `pmset -a disablesleep 1/0` を切り替えるだけ。
+ * 仕組み(macOS): macOS標準の `pmset -a disablesleep 1/0` を切り替えるだけ。
  *         Intel / Apple Silicon 両対応。root権限が要るので sudo 経由で叩く。
  *         `sudo -n`（非対話）を使うので、パスワードが要る設定だと即失敗して
  *         UIにエラーが出る（ハングしない）。→ README の sudoers 設定を推奨。
+ *
+ * 仕組み(Windows): 覚醒時に powercfg で現在の電源プランの「蓋を閉じたときの動作」
+ *         (LIDACTION) を AC/DC とも 0=「何もしない」に変更し、SetThreadExecutionState
+ *         (bun:ffi 経由) でスリープも抑止する。休止/終了/異常終了時には変更前の
+ *         LIDACTION を必ず復元する（変更前の値をファイルに保存し、起動時にも復旧）。
+ *         ※ macOS 側の挙動・UI・文言は一切変更していない。分岐は Windows 時のみ。
  */
 
 const http = require('http');
-const { execFile } = require('child_process');
+const { execFile, execFileSync } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+
+const IS_WIN = process.platform === 'win32';
 
 const PORT = process.env.PORT || 3939;
 const HOST = '127.0.0.1'; // ローカルのみ。外からは開けない。
 
 // 最後にブラウザから連絡があった時刻。これを見て「誰も見ていない」を判断する。
 let lastSeen = Date.now();
+
+/* ================================================================== */
+/*  Windows 専用: スリープ防止と LIDACTION の退避/復元                  */
+/*  （macOS 実行時はこのブロックの関数は一切呼ばれない）               */
+/* ================================================================== */
+let winAwake = false;         // Windows での覚醒状態（macOSの pmset 読取に相当）
+let winOrigLid = null;        // 退避した変更前 LIDACTION {ac, dc}
+let winEsSym = null;          // SetThreadExecutionState のFFIシンボル
+
+const ES_CONTINUOUS       = 0x80000000;
+const ES_SYSTEM_REQUIRED  = 0x00000001;
+
+function winBackupPath() {
+  const base = process.env.LOCALAPPDATA || process.env.APPDATA || os.tmpdir();
+  return path.join(base, 'Keepawake', 'lidaction-backup.json');
+}
+
+// SetThreadExecutionState を bun:ffi 経由で呼ぶ。失敗しても致命的にしない。
+function winSetExecState(flags) {
+  try {
+    if (!winEsSym) {
+      const { dlopen, FFIType } = require('bun:ffi');
+      const lib = dlopen('kernel32.dll', {
+        SetThreadExecutionState: { args: [FFIType.u32], returns: FFIType.u32 },
+      });
+      winEsSym = lib.symbols.SetThreadExecutionState;
+    }
+    winEsSym(flags >>> 0);
+    return true;
+  } catch (_) { return false; }
+}
+function winKeepAwakeOn()  { winSetExecState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED); }
+function winKeepAwakeOff() { winSetExecState(ES_CONTINUOUS); } // 継続フラグだけ＝抑止解除
+
+function pc(args) { // powercfg（非同期）
+  return new Promise((resolve, reject) => {
+    execFile('powercfg', args, { timeout: 8000, windowsHide: true }, (err, stdout, stderr) => {
+      if (err) reject(new Error(((stderr || err.message) + '').trim()));
+      else resolve((stdout || '') + '');
+    });
+  });
+}
+function pcSync(args) { // powercfg（同期・終了ハンドラ用）
+  return execFileSync('powercfg', args, { timeout: 8000, windowsHide: true }) + '';
+}
+
+// 現在の LIDACTION(AC/DC) を読む。出力はロケール依存なので 0x 値だけを拾う。
+async function winReadLid() {
+  let ac = null, dc = null;
+  try {
+    const out = await pc(['/query', 'SCHEME_CURRENT', 'SUB_BUTTONS', 'LIDACTION']);
+    const hexes = [...out.matchAll(/0x([0-9a-fA-F]+)/g)].map(m => parseInt(m[1], 16));
+    if (hexes.length >= 1) ac = hexes[0];
+    if (hexes.length >= 2) dc = hexes[1];
+  } catch (_) {}
+  // 読めなければ標準既定（1=スリープ）へ復元する方向に倒す（安全側）
+  return { ac: ac != null ? ac : 1, dc: dc != null ? dc : 1 };
+}
+
+async function winApplyLid(ac, dc) {
+  await pc(['/setacvalueindex', 'SCHEME_CURRENT', 'SUB_BUTTONS', 'LIDACTION', String(ac)]);
+  await pc(['/setdcvalueindex', 'SCHEME_CURRENT', 'SUB_BUTTONS', 'LIDACTION', String(dc)]);
+  await pc(['/setactive', 'SCHEME_CURRENT']);
+}
+function winApplyLidSync(ac, dc) {
+  pcSync(['/setacvalueindex', 'SCHEME_CURRENT', 'SUB_BUTTONS', 'LIDACTION', String(ac)]);
+  pcSync(['/setdcvalueindex', 'SCHEME_CURRENT', 'SUB_BUTTONS', 'LIDACTION', String(dc)]);
+  pcSync(['/setactive', 'SCHEME_CURRENT']);
+}
+
+async function winSetAwake(on) {
+  if (on) {
+    if (!winOrigLid) {
+      winOrigLid = await winReadLid();                 // 変更前の値を退避
+      try {
+        const p = winBackupPath();
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, JSON.stringify(winOrigLid)); // 異常終了に備えてディスクにも保存
+      } catch (_) {}
+    }
+    await winApplyLid(0, 0);                            // 蓋を閉じても「何もしない」
+    winKeepAwakeOn();                                   // スリープ抑止
+    winAwake = true;
+  } else {
+    winKeepAwakeOff();
+    await winRestoreLid();                              // 変更前へ復元
+    winAwake = false;
+  }
+}
+
+async function winRestoreLid() {
+  let orig = winOrigLid;
+  if (!orig) { try { orig = JSON.parse(fs.readFileSync(winBackupPath(), 'utf8')); } catch (_) { orig = null; } }
+  if (orig && orig.ac != null && orig.dc != null) {
+    try { await winApplyLid(orig.ac, orig.dc); } catch (_) {}
+  }
+  winOrigLid = null;
+  try { fs.unlinkSync(winBackupPath()); } catch (_) {}
+}
+
+// 同期復元（process 'exit' / uncaughtException 用）。execSyncで確実に戻す。
+function winRestoreLidSync() {
+  try { winKeepAwakeOff(); } catch (_) {}
+  let orig = winOrigLid;
+  if (!orig) { try { orig = JSON.parse(fs.readFileSync(winBackupPath(), 'utf8')); } catch (_) { return; } }
+  if (!orig || orig.ac == null || orig.dc == null) return;
+  try { winApplyLidSync(orig.ac, orig.dc); } catch (_) {}
+  try { fs.unlinkSync(winBackupPath()); } catch (_) {}
+}
+
+// 起動時の復旧: バックアップが残っていれば前回が異常終了 → 元に戻して消す。
+// 二重起動（EADDRINUSE）側では絶対に呼ばない（listen成功後にのみ呼ぶ）。
+function winRecoverOnStartup() {
+  try {
+    const orig = JSON.parse(fs.readFileSync(winBackupPath(), 'utf8'));
+    if (orig && orig.ac != null && orig.dc != null) winApplyLidSync(orig.ac, orig.dc);
+    fs.unlinkSync(winBackupPath());
+  } catch (_) { /* バックアップ無し＝正常 */ }
+}
+
+// Windows で既定ブラウザを開く
+function winOpenBrowser() {
+  try { execFile('cmd', ['/c', 'start', '', `http://${HOST}:${PORT}`], { windowsHide: true }); } catch (_) {}
+}
 
 function sh(cmd, args) {
   return new Promise((resolve, reject) => {
@@ -28,15 +163,17 @@ function sh(cmd, args) {
   });
 }
 
-// 現在の状態を pmset から読む
+// 現在の状態を pmset から読む（Windowsはメモリ上の状態を返す）
 async function isAwake() {
+  if (IS_WIN) return winAwake;
   const out = await sh('pmset', ['-g']);
   const m = out.match(/SleepDisabled\s+(\d)/);
   return m ? m[1] === '1' : false;
 }
 
-// disablesleep を 1/0 に。sudo -n で非対話実行。
+// disablesleep を 1/0 に。sudo -n で非対話実行。（WindowsはLIDACTION+抑止で切替）
 async function setAwake(on) {
+  if (IS_WIN) { await winSetAwake(on); return; }
   await sh('sudo', ['-n', 'pmset', '-a', 'disablesleep', on ? '1' : '0']);
 }
 
@@ -103,11 +240,21 @@ setInterval(async () => {
 
 server.on('error', (err) => {
   // 既に起動済み（.appを二重に開いた等）なら黙って終了。ブラウザ側はランチャーが開く。
-  if (err.code === 'EADDRINUSE') { console.log('already running'); process.exit(0); }
+  if (err.code === 'EADDRINUSE') {
+    if (IS_WIN) winOpenBrowser(); // Windowsは.exe自身が開く（復旧処理は行わない）
+    console.log('already running'); process.exit(0);
+  }
   else { console.error(err.message); process.exit(1); }
 });
 
+// Windows のみ: 異常終了時に LIDACTION を確実に戻すための終了ハンドラ
+if (IS_WIN) {
+  process.on('exit', winRestoreLidSync);
+  process.on('uncaughtException', (e) => { winRestoreLidSync(); console.error(e); process.exit(1); });
+}
+
 server.listen(PORT, HOST, () => {
+  if (IS_WIN) { winRecoverOnStartup(); winOpenBrowser(); } // 単独起動を確認後に復旧→ブラウザ起動
   console.log(`\n  keepawake → http://${HOST}:${PORT}\n  停止は Ctrl+C（終了時に自動で解除します）\n`);
 });
 

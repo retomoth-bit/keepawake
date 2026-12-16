@@ -170,9 +170,56 @@ mkdir "$DIST"; cp -R "$APP" "$DIST/"; cp "はじめにお読みください.txt"
 ditto -c -k --keepParent "$DIST" "Keepawake配布.zip"
 rm -rf "$DIST" dist "はじめにお読みください.txt"
 
+# =====================================================================
+#  Windows(x64) 版を同時に出力：Mac 上から単体 .exe を生成（bun クロスコンパイル）
+#  - SKIP_WIN=1 を付けると Windows 版をスキップ
+#  - 失敗しても Mac 版の成果物はそのまま残す
+# =====================================================================
+if [ "${SKIP_WIN:-0}" != "1" ]; then
+  echo "── Windows(x64) 版をビルド中 ──"
+  rm -rf winbuild "Keepawake-Windows.zip"
+  mkdir -p winbuild
+  if bun build server.js --compile --minify --windows-hide-console --target=bun-windows-x64 --outfile winbuild/Keepawake.exe; then
+    cat > "winbuild/はじめにお読みください_Windows.txt" <<'WREAD'
+Keepawake — 蓋を閉じても作業を続けさせるアプリ（Windows x64 版）
+================================================================
+
+【使い方】
+1. Keepawake.exe をダブルクリックします。
+
+2. 初回だけ青い画面「Windows によって PC が保護されました」が出ることがあります。
+   署名のない個人作成アプリのための警告です。あわてず次の操作を：
+   ・「詳細情報」をクリック
+   ・下に出る「実行」をクリック
+
+3. ブラウザが開き、まんなかに丸が出ます。
+   ・丸を押して【灯る】＝ 蓋を閉じても動き続けます（覚醒）
+   ・もう一度押して【消える】＝ ふつうの状態に戻ります（休止）
+
+【仕組み・安全性】
+   ・覚醒中だけ、電源プランの「蓋を閉じたときの動作」を一時的に「何もしない」に
+     変更し、スリープを抑止します。休止・終了・異常終了のいずれでも、変更前の
+     設定に自動で戻します（管理者権限は不要）。
+
+【終わりたいとき】
+   丸を押して【消える】＝休止に戻せば、ふつうの状態です。あとはタブを閉じてOK。
+
+【注意】
+   ・蓋を閉じたまま長時間使うと本体が熱くなります。風通しのよい所に。
+   ・電源を挿さないと電池を使い切ります。長く使うときは電源に挿してください。
+WREAD
+    ( cd winbuild && zip -q -r "../Keepawake-Windows.zip" "Keepawake.exe" "はじめにお読みください_Windows.txt" )
+    echo "✓ Keepawake-Windows.zip を作成しました"
+  else
+    echo "✗ Windows 版のビルドに失敗しました（bunのwindowsターゲット取得失敗など）。Mac版は完成しています。"
+  fi
+  rm -rf winbuild
+fi
+
 echo ""
 echo "=============================="
 echo "  完成しました。"
 echo "  フォルダに Keepawake.app と Keepawake配布.zip ができています。"
+echo "  （Windows 版も有効時: Keepawake-Windows.zip を出力）"
 echo "=============================="
 open . 2>/dev/null || true
