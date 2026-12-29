@@ -55,8 +55,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>Keepawake</string>
   <key>CFBundleDisplayName</key><string>Keepawake</string>
   <key>CFBundleIdentifier</key><string>com.retomoth.keepawake</string>
-  <key>CFBundleVersion</key><string>1.0</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1.2</string>
+  <key>CFBundleShortVersionString</key><string>1.2</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>Keepawake</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
@@ -67,14 +67,16 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 # --- 初回セットアップ（root権限で sudoers を1行だけ安全に書く） ---
+#  許可するのは「スリープ禁止のオン・オフ」の2つの命令だけ。v1.1 までは pmset 全体を許可していたので、
+#  ファイル名を keepawake-v2 に変え、古い許可（keepawake）はここで消す。
 cat > "$APP/Contents/Resources/setup-sudoers.sh" <<'SETUP'
 #!/bin/bash
 # osascript の管理者権限経由で root として実行される。引数1 = ユーザー名。
 U="$1"; [ -z "$U" ] && exit 1
 TMP="$(/usr/bin/mktemp)"
-/usr/bin/printf '%s ALL=(root) NOPASSWD: /usr/bin/pmset\n' "$U" > "$TMP"
+/usr/bin/printf '%s ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1\n' "$U" > "$TMP"
 if /usr/sbin/visudo -cf "$TMP" >/dev/null 2>&1; then
-  /usr/bin/install -m 440 -o root -g wheel "$TMP" /etc/sudoers.d/keepawake
+  /usr/bin/install -m 440 -o root -g wheel "$TMP" /etc/sudoers.d/keepawake-v2 && /bin/rm -f /etc/sudoers.d/keepawake
 fi
 /bin/rm -f "$TMP"
 SETUP
@@ -96,10 +98,15 @@ case "$(/usr/bin/uname -m)" in
 esac
 [ -x "$BIN" ] || BIN="$(/bin/ls "$RES"/keepawake-* 2>/dev/null | /usr/bin/head -1)"
 
-# 初回のみ: pmset をパスワードなしで使えるよう登録（管理者ダイアログ1回）
-if [ ! -f /etc/sudoers.d/keepawake ]; then
+# 初回のみ: スリープ禁止のオン・オフだけをパスワードなしで使えるよう登録（管理者ダイアログ1回）
+# パスワードは macOS の画面に入力され、このアプリには渡らない。
+if [ ! -f /etc/sudoers.d/keepawake-v2 ]; then
   U="$(/usr/bin/whoami)"
-  /usr/bin/osascript -e "do shell script \"'$RES/setup-sudoers.sh' '$U'\" with administrator privileges" 2>/dev/null || true
+  LC_ALL=en_US.UTF-8 /usr/bin/osascript - "$RES/setup-sudoers.sh" "$U" 2>/dev/null <<'OSA' || true
+on run argv
+  do shell script (quoted form of (item 1 of argv)) & " " & (quoted form of (item 2 of argv)) with prompt "Keepawake: スリープの切り替えを許可するための、最初の1回だけの設定です。" with administrator privileges
+end run
+OSA
 fi
 
 # 旧バージョンが入れた常駐サービスがあれば掃除（今は常駐しない方式）
@@ -149,6 +156,8 @@ Keepawake — MacBookの蓋を閉じても作業を続けさせるアプリ
    ・Macのパスワード（またはTouch ID）で許可する
 
 3. もう一度パスワードを聞かれたら入力します（初回セットアップです）。
+   スリープの切り替えを許可してもらうためのものです。入力先はmacOSの画面で、
+   アプリには渡りません。
 
 4. ブラウザが開き、まんなかに丸が出ます。
    ・丸を押して【灯る】＝ 蓋を閉じても動き続けます
@@ -159,15 +168,22 @@ Keepawake — MacBookの蓋を閉じても作業を続けさせるアプリ
 【終わりたいとき】
    丸を押して【消える】＝休止に戻せば、ふつうの状態です。あとはタブを閉じてOK。
 
+【アプリを消すとき】
+   1. 丸を消して休止に戻し、タブを閉じる
+   2. 「ターミナル」に次の1行を貼って実行し、Macのパスワードを入力する
+      sudo pmset -a disablesleep 0; sudo rm -f /etc/sudoers.d/keepawake /etc/sudoers.d/keepawake-v2
+   3. Keepawake.app をゴミ箱に入れる
+
 【注意】
    ・蓋を閉じたまま長時間使うと本体が熱くなります。風通しのよい所に。
    ・電源を挿さないと電池を使い切ります。長く使うときは電源に挿してください。
 READ
 
 # --- 配布用zip（.app＋説明をまとめる） ---
-DIST="Keepawake"; rm -rf "$DIST" "Keepawake配布.zip"
+DIST="Keepawake"; rm -rf "$DIST" "Keepawake-Mac.zip"
 mkdir "$DIST"; cp -R "$APP" "$DIST/"; cp "はじめにお読みください.txt" "$DIST/"
-ditto -c -k --keepParent "$DIST" "Keepawake配布.zip"
+# 「._」で始まる付属ファイルが混ざらないようにする（展開のしかたによっては署名の確認に失敗するため）
+ditto -c -k --norsrc --noextattr --keepParent "$DIST" "Keepawake-Mac.zip"
 rm -rf "$DIST" dist "はじめにお読みください.txt"
 
 # =====================================================================
@@ -204,6 +220,9 @@ Keepawake — 蓋を閉じても作業を続けさせるアプリ（Windows x64 
 【終わりたいとき】
    丸を押して【消える】＝休止に戻せば、ふつうの状態です。あとはタブを閉じてOK。
 
+【アプリを消すとき】
+   丸を消して休止に戻し、タブを閉じて30秒ほど待ってから、Keepawake.exe を削除します。
+
 【注意】
    ・蓋を閉じたまま長時間使うと本体が熱くなります。風通しのよい所に。
    ・電源を挿さないと電池を使い切ります。長く使うときは電源に挿してください。
@@ -219,7 +238,7 @@ fi
 echo ""
 echo "=============================="
 echo "  完成しました。"
-echo "  フォルダに Keepawake.app と Keepawake配布.zip ができています。"
+echo "  フォルダに Keepawake.app と Keepawake-Mac.zip ができています。"
 echo "  （Windows 版も有効時: Keepawake-Windows.zip を出力）"
 echo "=============================="
 open . 2>/dev/null || true

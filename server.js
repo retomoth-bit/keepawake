@@ -27,6 +27,18 @@ const IS_WIN = process.platform === 'win32';
 const PORT = process.env.PORT || 3939;
 const HOST = '127.0.0.1'; // ローカルのみ。外からは開けない。
 
+// このアプリ自身の画面からの操作だけを受け付ける。
+// 127.0.0.1 で待ち受けていても、同じPCのブラウザで開いた別のサイトからは命令を送れてしまうため。
+//  - Host  : 外部のドメイン名を 127.0.0.1 に向ける手口（DNSリバインディング）を防ぐ
+//  - Origin: 別のサイトのページから丸を切り替えられるのを防ぐ（ブラウザはPOSTに必ず付ける）
+const OWN_HOSTS = [`127.0.0.1:${PORT}`, `localhost:${PORT}`];
+function isOwnRequest(req) {
+  if (!OWN_HOSTS.includes(req.headers.host)) return false;
+  const origin = req.headers.origin;
+  if (req.method === 'POST') return OWN_HOSTS.some(h => origin === `http://${h}`);
+  return true;
+}
+
 // 最後にブラウザから連絡があった時刻。これを見て「誰も見ていない」を判断する。
 let lastSeen = Date.now();
 
@@ -174,7 +186,8 @@ async function isAwake() {
 // disablesleep を 1/0 に。sudo -n で非対話実行。（WindowsはLIDACTION+抑止で切替）
 async function setAwake(on) {
   if (IS_WIN) { await winSetAwake(on); return; }
-  await sh('sudo', ['-n', 'pmset', '-a', 'disablesleep', on ? '1' : '0']);
+  // sudoers で許可しているのはこの2つの形だけ（build-app.command の setup-sudoers.sh と必ずそろえる）
+  await sh('sudo', ['-n', '/usr/bin/pmset', '-a', 'disablesleep', on ? '1' : '0']);
 }
 
 function json(res, code, obj) {
@@ -187,10 +200,19 @@ function json(res, code, obj) {
 }
 
 const server = http.createServer(async (req, res) => {
+  if (!isOwnRequest(req)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('forbidden');
+  }
   lastSeen = Date.now(); // ブラウザから連絡があった＝まだ使われている
   try {
     if (req.method === 'GET' && (req.url === '/' || req.url === '/index.html')) {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        // 別のサイトに埋め込んで、気づかせずに押させる手口を防ぐ
+        'X-Frame-Options': 'DENY',
+        'Content-Security-Policy': "frame-ancestors 'none'",
+      });
       return res.end(PAGE);
     }
 
